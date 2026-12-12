@@ -3,7 +3,7 @@ import { Game, type HudState } from './game/engine';
 import { MicInput, Sfx } from './game/audio';
 import { Hud } from './components/Hud';
 import { Panel } from './components/Panel';
-import { MicCheck } from './components/MicCheck';
+import { Permissions } from './components/Permissions';
 
 export default function App() {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -15,8 +15,11 @@ export default function App() {
   const [panel, setPanel] = useState(false);
   const [starting, setStarting] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [checking, setChecking] = useState(false);
+  const [perms, setPerms] = useState(false);
   const statusRef = useRef('menu');
+  // Menu is not driven by HUD frames, so poll lightly while it is visible to keep
+  // the voice/audio indicator honest.
+  const [, menuTick] = useState(0);
 
   useEffect(() => {
     if (!hostRef.current) return;
@@ -46,6 +49,13 @@ export default function App() {
     });
   }, []);
 
+  const status = hud?.status ?? 'menu';
+  useEffect(() => {
+    if (status !== 'menu') return;
+    const id = setInterval(() => menuTick((n) => n + 1), 400);
+    return () => clearInterval(id);
+  }, [status]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key.toLowerCase() === 'p') {
@@ -64,21 +74,22 @@ export default function App() {
     };
   }, [togglePanel]);
 
-  const begin = async () => {
+  // Pressing play raises the permission notification FIRST. It asks for voice
+  // and audio separately and only unlocks the game once both are really on.
+  const begin = () => {
     setStarting(true);
+    // Kick off the mic request immediately (still inside the click gesture) and
+    // show the prompt at the same time so the user sees what is being asked for.
     if (!micStarted.current) {
       micStarted.current = true;
-      await mic.start();
-      if (mic.ctx) sfx.attach(mic.ctx);
+      void mic.start();
     }
+    setPerms(true);
     setStarting(false);
-    // Always show the mic check first, so a broken mic is obvious here
-    // instead of looking like a broken game.
-    setChecking(true);
   };
 
   const startRun = () => {
-    setChecking(false);
+    setPerms(false);
     setPanel(false);
     gameRef.current?.setPaused(false);
     gameRef.current?.start();
@@ -90,8 +101,6 @@ export default function App() {
     gameRef.current?.start();
   };
 
-  const status = hud?.status ?? 'menu';
-
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#14101c]">
       <div ref={hostRef} className="absolute inset-0" />
@@ -100,10 +109,33 @@ export default function App() {
 
       {status === 'playing' && hud && <Hud hud={hud} onOpen={() => togglePanel(true)} />}
 
-      {checking && <MicCheck mic={mic} onDone={startRun} />}
+      {perms && (
+        <Permissions
+          mic={mic}
+          muted={muted}
+          onMute={() => {
+            sfx.setMuted(!muted);
+            setMuted(!muted);
+          }}
+          onEnableAudio={async () => sfx.enable(mic.ctx)}
+          onReady={startRun}
+          onDismiss={() => setPerms(false)}
+        />
+      )}
 
       {status === 'menu' && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-between p-4 font-comic">
+          {/* always-visible permission state, so nothing is a surprise on press */}
+          <button
+            className="cbtn pointer-events-auto absolute right-3 top-3 flex items-center gap-2 px-2 py-1 text-xs"
+            onClick={() => setPerms(true)}
+            title="Voice & audio settings"
+          >
+            <span className={`inline-block h-2.5 w-2.5 rounded-full border-2 border-[var(--ink)] ${mic.ok && mic.speechOk ? 'bg-green-400' : 'bg-red-500'}`} />
+            🎤 {mic.ok && mic.speechOk ? 'VOICE ON' : 'VOICE OFF'}
+            <span className={`inline-block h-2.5 w-2.5 rounded-full border-2 border-[var(--ink)] ${hud?.audioOn ? 'bg-green-400' : 'bg-red-500'}`} />
+            🔊 {hud?.audioOn ? 'ON' : 'OFF'}
+          </button>
           <div className="mt-2 text-center sm:mt-6">
             <div className="title-text text-[22vw] sm:text-[9rem]">THE ROOK</div>
             <div className="mt-3 inline-block -rotate-1 rounded-xl border-[3px] border-[var(--ink)] bg-white px-4 py-1 text-xl sm:text-3xl" style={{ boxShadow: '5px 5px 0 var(--ink)' }}>

@@ -8,7 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "smoke": "node scripts/smoke.mjs",
-    "test:rook": "node scripts/rook-test.mjs"
+    "test:rook": "node scripts/rook-test.mjs",
+    "test:audio": "node scripts/audio-test.mjs",
+    "test": "npm run test:rook && npm run test:audio && npm run smoke"
   },
   "dependencies": {
     "clsx": "2.1.1",

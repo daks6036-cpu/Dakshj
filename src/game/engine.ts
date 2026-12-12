@@ -50,6 +50,7 @@ export interface HudState {
   micState: string;
   speechState: string;
   lastHeard: string;
+  audioOn: boolean;
   // events & fun
   event: GameEvent | null;
   eventT: number;
@@ -3176,6 +3177,7 @@ export class Game {
       micState: this.mic.micState,
       speechState: this.mic.speechState,
       lastHeard: this.mic.lastHeard,
+      audioOn: this.sfx.running,
       event: this.event,
       eventT: Math.max(0, this.eventT),
       starT: Math.max(0, this.starT),

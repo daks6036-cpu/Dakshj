@@ -94,6 +94,12 @@ export class MicInput {
 
   async start(): Promise<boolean> {
     this.micState = 'requesting';
+    // retry path: release the previous stream so we do not leak tracks
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+      this.analyser = null;
+    }
     const w = window as any;
     const AC: typeof AudioContext = w.AudioContext || w.webkitAudioContext;
     if (!w.isSecureContext && !w.AudioContext) {
@@ -127,7 +133,13 @@ export class MicInput {
       const name = String(e?.name || '');
       this.micState = name === 'NotAllowedError' || name === 'SecurityError' ? 'denied' : 'missing';
     }
-    this.startSpeech();
+    // only boot speech once; a second recogniser would double-count ROOKs
+    if (!this.speechActive) this.startSpeech();
+    else if (this.speechState === 'denied' && this.ok) {
+      // permission was granted since the last attempt — try listening again
+      this.speechActive = true;
+      this.spawnRec();
+    }
     return this.ok;
   }
 
@@ -384,17 +396,49 @@ export class Sfx {
   master: GainNode | null = null;
   muted = false;
   private noiseBuf: AudioBuffer | null = null;
+  /** True when the context exists and is actually running (not suspended). */
+  get running() {
+    return !!this.ctx && this.ctx.state === 'running' && !!this.master;
+  }
 
   attach(ctx: AudioContext) {
-    if (this.ctx === ctx) return;
+    if (this.ctx === ctx) {
+      // same context — make sure it is actually running
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+      return;
+    }
     this.ctx = ctx;
     this.master = ctx.createGain();
-    this.master.gain.value = 0.5;
+    this.master.gain.value = this.muted ? 0 : 0.5;
     this.master.connect(ctx.destination);
     const len = ctx.sampleRate;
     this.noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
     const d = this.noiseBuf.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  }
+
+  /**
+   * Start audio WITHOUT depending on the microphone.
+   * Called directly from a click handler so the browser unlocks audio playback.
+   */
+  async enable(sharedCtx?: AudioContext | null): Promise<boolean> {
+    const w = window as any;
+    const AC: typeof AudioContext | undefined = w.AudioContext || w.webkitAudioContext;
+    // Prefer the microphone's context when we have one: one context for the whole
+    // game means one unlock, one mixer, and audio works even if the mic is denied.
+    const use = sharedCtx || this.ctx || (AC ? new AC() : null);
+    if (!use) return false;
+    try {
+      if (use.state === 'suspended') await use.resume().catch(() => {});
+      // attach() creates the master gain; it must run BEFORE this.ctx is set to
+      // `use`, otherwise it early-returns and we end up with no mixer at all.
+      if (!this.master) this.attach(use);
+      else this.ctx = use;
+      if (use.state !== 'running') await use.resume().catch(() => {});
+      return this.running;
+    } catch {
+      return false;
+    }
   }
 
   setMuted(m: boolean) {
