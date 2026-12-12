@@ -1,11 +1,58 @@
 // Microphone loudness + browser speech recognition (no API key needed) + synthesized SFX.
-// STRICT ROOK GATE: you ONLY move when you say the word "ROOK" (or close variants).
+// STRICT ROOK GATE: you ONLY move when you say the word "ROOK" (or a close phonetic match).
 // Shouting anything else = zero movement. Loudness only controls HOW FAST while ROOK is active.
 
 type Dir = 'up' | 'down' | 'left' | 'right';
 
-// Tightened: only true ROOK sounds. Removed look/luke/roof/route/rick which caused false moves.
-const ROOK_RE = /\b(rooks?|rooke|rouk|rukh|ruk|rock|rocks|brook|brooks)\b/g;
+/**
+ * Phonetic matcher for "ROOK".
+ *
+ * Speech APIs rarely transcribe a shouted "ROOK" as the word "rook" — accents
+ * (especially Indian English) give ruk, rukh, ruck, rock, ruook. We normalise
+ * hard so all of them land on the same key, while still rejecting the words
+ * that used to cause false moves: look, luke, roof, route, rick, broke.
+ */
+const ROOK_BLOCK = new Set([
+  'look', 'luke', 'roof', 'route', 'rick', 'broke', 'broken', 'book', 'took', 'krook', 'brok', 'grok',
+  'ok', 'okay', 'row', 'rack', 'reck', 'wreck', 'rim', 'run', 'ruin', 'rocky', 'rookie', 'cookie', 'croak', 'creak', 'crock',
+]);
+
+/** Lowercase, strip punctuation, drop a plural s, collapse repeated letters. */
+function canon(raw: string): string {
+  let w = raw.toLowerCase().replace(/[^a-z]/g, '');
+  if (!w) return '';
+  if (w.length > 4 && w.endsWith('s')) w = w.slice(0, -1);
+  return w.replace(/(.)\1+/g, '$1');
+}
+
+/** Fold spelling variants that all sound like "rook": rock/ruck/ruk/rukh -> rOk. */
+function fold(w: string): string {
+  return w.replace(/ck/g, 'k').replace(/q/g, 'k').replace(/[ou]+/g, 'O').replace(/h+$/, '');
+}
+
+export function isRookToken(raw: string): boolean {
+  const orig = raw.toLowerCase().replace(/[^a-z]/g, '');
+  if (!orig) return false;
+  // Specific shouted-ROOK shapes, checked before the block list:
+  if (/^o{3,}k$/.test(orig)) return true; // "ROOOOK" transcribed without the R
+  if (/^[bcg]ro{1,}k$/.test(orig)) return true; // brook / crook / grook
+  const w = canon(raw);
+  if (!w || ROOK_BLOCK.has(w)) return false;
+  const f = fold(w);
+  return f === 'rOk' || f === 'rOke';
+}
+
+/** How many times "ROOK" appears in a transcript. */
+export function countRooks(text: string): number {
+  let n = 0;
+  for (const tok of text.toLowerCase().split(/[^a-z]+/)) {
+    if (tok && isRookToken(tok)) n++;
+  }
+  return n;
+}
+
+export type MicState = 'idle' | 'requesting' | 'on' | 'denied' | 'missing' | 'insecure';
+export type SpeechState = 'idle' | 'listening' | 'restarting' | 'denied' | 'unsupported' | 'network' | 'error';
 
 export class MicInput {
   ctx: AudioContext | null = null;
@@ -13,6 +60,9 @@ export class MicInput {
   stream: MediaStream | null = null;
   buf: Float32Array<ArrayBuffer> = new Float32Array(1024);
   ok = false;
+  micState: MicState = 'idle';
+  speechState: SpeechState = 'idle';
+  /** Mirrors speechState === 'listening' for the HUD. */
   speechOk = false;
   speechActive = false;
   sensitivity = 1; // 0.5 .. 2
@@ -25,120 +75,212 @@ export class MicInput {
   rookHold = 0; // seconds remaining of rook gate
   loudNoRook = false; // shouting loud but NOT saying ROOK (for HUD feedback)
   lastRookAt = 0;
+  lastHeard = ''; // last transcript the recogniser produced
+  // Recognition language. Defaults to the browser locale (en-IN on Indian
+  // devices) because en-US mishears Indian English badly.
+  lang = '';
+  lastRookWord = ''; // the exact word we accepted as ROOK
+  heardLog: string[] = []; // recent transcripts, for the mic-check panel
   private calibSamples: number[] = [];
   private rec: any = null;
+  private SpeechCtor: any = null;
+  private recRunning = false;
+  private restartQueued = false;
+  private backoff = 0.4;
   private seen = new Map<number, number>();
   private pendingRooks = 0;
   private pendingDirs: Dir[] = [];
   private errors = 0;
-  lastHeard = '';
 
   async start(): Promise<boolean> {
-    const AC: typeof AudioContext = (window as any).AudioContext || (window as any).webkitAudioContext;
-    this.ctx = this.ctx || new AC();
-    if (this.ctx.state === 'suspended') await this.ctx.resume().catch(() => {});
+    this.micState = 'requesting';
+    const w = window as any;
+    const AC: typeof AudioContext = w.AudioContext || w.webkitAudioContext;
+    if (!w.isSecureContext && !w.AudioContext) {
+      this.micState = 'insecure';
+    }
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-      });
+      if (!AC) throw new Error('no AudioContext');
+      this.ctx = this.ctx || new AC();
+      if (this.ctx.state === 'suspended') await this.ctx.resume().catch(() => {});
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('no getUserMedia');
+      // Ask for the most permissive stream first; fall back if the browser rejects
+      // the constraints (some mobile browsers throw on exact constraint sets).
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        });
+      } catch {
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       const src = this.ctx.createMediaStreamSource(this.stream);
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 1024;
       this.analyser.smoothingTimeConstant = 0;
       src.connect(this.analyser);
       this.ok = true;
+      this.micState = 'on';
       this.calibrating = 1.3;
       this.calibSamples = [];
-    } catch {
+    } catch (e: any) {
       this.ok = false;
+      const name = String(e?.name || '');
+      this.micState = name === 'NotAllowedError' || name === 'SecurityError' ? 'denied' : 'missing';
     }
     this.startSpeech();
     return this.ok;
   }
 
+  // ------------------------------------------------------------- speech engine
   private startSpeech() {
-    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const w = window as any;
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!SR) {
+      this.speechState = 'unsupported';
       this.speechOk = false;
       return;
     }
-    this.speechOk = true;
+    this.SpeechCtor = SR;
+    if (!this.lang) {
+      const nav = navigator as any;
+      const loc = String(nav.language || nav.languages?.[0] || 'en-US');
+      // keep a region if given, otherwise default to US English
+      this.lang = /^en/i.test(loc) ? loc : 'en-US';
+    }
     this.speechActive = true;
-    const boot = () => {
-      if (!this.speechActive) return;
-      try {
-        const r = new SR();
-        r.continuous = true;
-        r.interimResults = true;
-        r.lang = 'en-US';
-        r.maxAlternatives = 3;
-        this.seen.clear();
-        r.onresult = (e: any) => {
-          for (let i = e.resultIndex; i < e.results.length; i++) {
-            const res = e.results[i];
-            let best = 0;
-            let text = '';
-            let bestConf = 0;
-            for (let a = 0; a < res.length; a++) {
-              const t = String(res[a].transcript || '').toLowerCase();
-              const c = (t.match(ROOK_RE) || []).length;
-              const conf = typeof res[a].confidence === 'number' ? res[a].confidence : 0.5;
-              // Prefer higher rook-count, tie-break by confidence
-              if (c > best || (c === best && conf > bestConf)) {
-                best = c;
-                text = t;
-                bestConf = conf;
-              }
+    this.speechState = 'idle';
+    this.spawnRec();
+  }
+
+  /** (Re)create the recogniser. Chrome kills sessions after silence — restart. */
+  private spawnRec() {
+    if (!this.speechActive || this.SpeechCtor === null) return;
+    if (this.recRunning) return;
+    let r: any;
+    try {
+      r = new this.SpeechCtor();
+    } catch {
+      this.scheduleRestart(1);
+      return;
+    }
+    r.continuous = true;
+    r.interimResults = true;
+    r.lang = this.lang || 'en-US';
+    r.maxAlternatives = 5;
+    // Result indices restart with every new session, so reset the counter.
+    this.seen.clear();
+
+    r.onstart = () => {
+      this.recRunning = true;
+      this.speechState = 'listening';
+      this.speechOk = true;
+      this.errors = 0;
+      this.backoff = 0.4;
+    };
+
+    r.onresult = (e: any) => {
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const res = e.results[i];
+        let best = '';
+        let found = 0;
+        let rookWord = '';
+        // Look at EVERY alternative, not just the first — the first is often
+        // "ruck" while a later one is "rook".
+        for (let a = 0; a < res.length; a++) {
+          const t = String(res[a].transcript || '').toLowerCase().trim();
+          if (!t) continue;
+          if (!best) best = t;
+          const n = countRooks(t);
+          if (n > 0) {
+            found = Math.max(found, n);
+            rookWord = t;
+            best = t;
+          }
+        }
+        if (best) {
+          this.lastHeard = best.slice(-48);
+          // keep a short transcript log for the mic-check panel
+          if (res.isFinal || found > 0) {
+            if (this.heardLog[this.heardLog.length - 1] !== this.lastHeard) {
+              this.heardLog.push(this.lastHeard);
+              if (this.heardLog.length > 6) this.heardLog.shift();
             }
-            // Only count if we actually matched ROOK — ignore all other shouts
-            this.lastHeard = text.trim().slice(-40);
-            const prev = this.seen.get(i) || 0;
-            if (best > prev) {
-              // Require reasonable confidence OR final result to avoid "look" false positives
-              if (bestConf >= 0.25 || res.isFinal) {
-                this.pendingRooks += best - prev;
-                this.seen.set(i, best);
-              }
-            }
-            if (/\b(left)\b/.test(text)) this.pendingDirs.push('left');
-            if (/\b(right)\b/.test(text)) this.pendingDirs.push('right');
-            if (/\b(up|forward|north)\b/.test(text)) this.pendingDirs.push('up');
-            if (/\b(down|back|south)\b/.test(text)) this.pendingDirs.push('down');
-            this.errors = 0;
           }
-        };
-        r.onerror = (ev: any) => {
-          const code = ev?.error;
-          if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'language-not-supported') {
-            this.speechActive = false;
-            this.speechOk = false;
-          } else if (code === 'network') {
-            this.errors += 3;
-          } else {
-            this.errors++;
-          }
-        };
-        r.onend = () => {
-          if (!this.speechActive) return;
-          if (this.errors > 8) {
-            this.speechOk = false;
-            this.speechActive = false;
-            return;
-          }
-          setTimeout(boot, 250);
-        };
-        r.start();
-        this.rec = r;
-      } catch {
-        setTimeout(boot, 800);
+        }
+        if (found <= 0) continue;
+        const prev = this.seen.get(i) ?? 0;
+        if (found > prev) {
+          // Accept immediately: confidence scores from the Speech API are
+          // unreliable for shouted single words, and a missed ROOK is far more
+          // frustrating than an extra dash.
+          this.pendingRooks += found - prev;
+          this.seen.set(i, found);
+          this.lastRookWord = rookWord;
+          this.armGate();
+        }
       }
     };
-    boot();
+
+    r.onerror = (ev: any) => {
+      const code = String(ev?.error || '');
+      // "no-speech" / "aborted" are normal between shouts — never fatal
+      if (code === 'no-speech' || code === 'aborted') return;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        this.speechActive = false;
+        this.speechOk = false;
+        this.speechState = 'denied';
+        return;
+      }
+      if (code === 'network') {
+        this.speechOk = false;
+        this.speechState = 'network';
+      } else {
+        this.speechState = 'error';
+      }
+      this.errors++;
+    };
+
+    r.onend = () => {
+      this.recRunning = false;
+      if (!this.speechActive) return;
+      // Chrome ends the session after ~60s of quiet. Come straight back.
+      this.speechState = 'restarting';
+      this.speechOk = false;
+      this.scheduleRestart();
+    };
+
+    try {
+      r.start();
+      this.rec = r;
+    } catch {
+      // start() throws if already running — back off and retry
+      this.recRunning = false;
+      this.scheduleRestart(0.8);
+    }
+  }
+
+  private scheduleRestart(sec?: number) {
+    if (!this.speechActive || this.restartQueued) return;
+    this.restartQueued = true;
+    const delay = (sec ?? this.backoff) * 1000;
+    // exponential-ish backoff capped, so a broken network does not spin the CPU
+    this.backoff = Math.min(4, this.backoff * 1.5);
+    setTimeout(() => {
+      this.restartQueued = false;
+      if (this.speechActive) this.spawnRec();
+    }, delay);
+  }
+
+  /** Open the movement gate for 1.2s. */
+  private armGate() {
+    this.rookActive = true;
+    this.rookHold = 1.2;
+    this.lastRookAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.speechOk = this.speechState === 'listening';
   }
 
   /** Called every frame. */
   update(dt: number) {
-    // decay rook gate
     if (this.rookHold > 0) {
       this.rookHold -= dt;
       if (this.rookHold <= 0) {
@@ -182,7 +324,6 @@ export class MicInput {
       this.loudNoRook = false;
     } else {
       this.gatedLevel = 0;
-      // shouting loud but no ROOK word = show feedback
       this.loudNoRook = this.level > 0.35;
     }
   }
@@ -192,15 +333,24 @@ export class MicInput {
     this.calibSamples = [];
   }
 
+  /** Switch recognition language and restart the recogniser immediately. */
+  setLang(lang: string) {
+    if (lang === this.lang) return;
+    this.lang = lang;
+    try {
+      this.rec?.abort?.();
+    } catch {
+      /* ignore */
+    }
+    this.recRunning = false;
+    this.speechState = 'restarting';
+    this.spawnRec();
+  }
+
   consumeRooks() {
     const n = this.pendingRooks;
     this.pendingRooks = 0;
-    if (n > 0) {
-      // Refresh gate: ROOK word keeps you moving for 1.2s
-      this.rookActive = true;
-      this.rookHold = 1.2;
-      this.lastRookAt = performance.now();
-    }
+    if (n > 0) this.armGate();
     return n;
   }
 
@@ -221,6 +371,7 @@ export class MicInput {
     this.stream = null;
     this.analyser = null;
     this.ok = false;
+    this.micState = 'idle';
     this.rookActive = false;
     this.rookHold = 0;
     this.gatedLevel = 0;

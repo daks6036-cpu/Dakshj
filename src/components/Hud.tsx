@@ -116,7 +116,7 @@ export function Hud({ hud, onOpen }: { hud: HudState; onOpen: () => void }) {
                   ? 'ROOK! GO!'
                   : hud.micOk && hud.speechOk
                     ? 'say “ROOK” to move'
-                    : 'hold SPACE to move'}
+                    : '⚠️ voice off — open ☰'}
             </span>
           </div>
 
@@ -131,6 +131,11 @@ export function Hud({ hud, onOpen }: { hud: HudState; onOpen: () => void }) {
             </span>
           </div>
         </div>
+        {(!hud.micOk || !hud.speechOk) && (
+          <div className="mt-1 text-center text-xs font-bold text-[#ffd6e6]">
+            ⚠️ Voice is not listening — you cannot move. Open ☰ to fix it.
+          </div>
+        )}
         {hud.calibrating && (
           <div className="mt-1 text-center text-xs text-[#ffd6e6]">🤫 calibrating mic — stay quiet…</div>
         )}

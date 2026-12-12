@@ -46,6 +46,10 @@ export interface HudState {
   rookGate: boolean;
   loudNoRook: boolean;
   gatedLevel: number;
+  // diagnostics so a silent mic is never mistaken for a broken game
+  micState: string;
+  speechState: string;
+  lastHeard: string;
   // events & fun
   event: GameEvent | null;
   eventT: number;
@@ -277,7 +281,6 @@ export class Game {
     trailT: 0,
     quakeT: 0,
     usedWind: false,
-    keyLevel: 0,
     totemCd: 0,
     dead: false,
   };
@@ -552,7 +555,7 @@ export class Game {
   private onKeyDown = (e: KeyboardEvent) => {
     const k = e.key.toLowerCase();
     this.keys[k] = true;
-    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
     if (k === 'w' || k === 'arrowup') this.setHeading(0, -1);
     else if (k === 's' || k === 'arrowdown') this.setHeading(0, 1);
     else if (k === 'a' || k === 'arrowleft') this.setHeading(-1, 0);
@@ -1875,18 +1878,9 @@ export class Game {
       if (d === 'down') this.setHeading(0, 1);
     }
 
-    // === STRICT ROOK GATE: ONLY the word "ROOK" moves you. Any other shout = 0 movement. ===
+    // === STRICT ROOK GATE: ONLY the word "ROOK" moves you. No keyboard bypass. ===
     // Loudness only controls HOW FAST while ROOK is active.
-    let rawLvl = mic.level * (1 + 0.25 * (this.up.ear || 0));
-    let spaceHeld = false;
-    // SPACE always works as the ROOK stand-in: no mic at all, or the browser has
-    // no word detection (Firefox/Safari) — otherwise those players get stuck.
-    const spaceMode = !mic.ok || !mic.speechOk;
-    if (spaceMode) {
-      spaceHeld = !!this.keys[' '];
-      p.keyLevel = clamp(p.keyLevel + (spaceHeld ? 3.2 : -5) * dt, 0, 1);
-      rawLvl = p.keyLevel;
-    }
+    const rawLvl = mic.level * (1 + 0.25 * (this.up.ear || 0));
     const words = mic.consumeRooks();
     // WORDS ALWAYS COUNT while playing (intro included) — swallowing a shout the
     // player just made feels broken. Stale menu/pause shouts are flushed instead.
@@ -1898,11 +1892,6 @@ export class Game {
       p.vz += p.hz * 7 * Math.min(3, words) * dashBoost;
       this.worldPopup('ROOK!', p.x, 4.6, p.z, { color: '#ffffff', size: 40 });
       this.sfx.whoosh();
-    }
-    // SPACE also opens the gate (fallback)
-    if (spaceHeld) {
-      p.wordT = Math.max(p.wordT, 0.3);
-      p.wordPow = Math.max(p.wordPow, 0.9);
     }
     p.wordT = Math.max(0, p.wordT - dt);
     const gateOpen = p.wordT > 0 || mic.rookActive;
@@ -3184,6 +3173,9 @@ export class Game {
       rookGate: p.wordT > 0 || this.mic.rookActive,
       loudNoRook: !this.mic.rookActive && !!this.mic.loudNoRook,
       gatedLevel: this.mic.rookActive ? this.mic.gatedLevel : p.level,
+      micState: this.mic.micState,
+      speechState: this.mic.speechState,
+      lastHeard: this.mic.lastHeard,
       event: this.event,
       eventT: Math.max(0, this.eventT),
       starT: Math.max(0, this.starT),

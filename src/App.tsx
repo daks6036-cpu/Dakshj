@@ -3,6 +3,7 @@ import { Game, type HudState } from './game/engine';
 import { MicInput, Sfx } from './game/audio';
 import { Hud } from './components/Hud';
 import { Panel } from './components/Panel';
+import { MicCheck } from './components/MicCheck';
 
 export default function App() {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -14,6 +15,7 @@ export default function App() {
   const [panel, setPanel] = useState(false);
   const [starting, setStarting] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [checking, setChecking] = useState(false);
   const statusRef = useRef('menu');
 
   useEffect(() => {
@@ -70,6 +72,13 @@ export default function App() {
       if (mic.ctx) sfx.attach(mic.ctx);
     }
     setStarting(false);
+    // Always show the mic check first, so a broken mic is obvious here
+    // instead of looking like a broken game.
+    setChecking(true);
+  };
+
+  const startRun = () => {
+    setChecking(false);
     setPanel(false);
     gameRef.current?.setPaused(false);
     gameRef.current?.start();
@@ -90,6 +99,8 @@ export default function App() {
       <div className="halftone" />
 
       {status === 'playing' && hud && <Hud hud={hud} onOpen={() => togglePanel(true)} />}
+
+      {checking && <MicCheck mic={mic} onDone={startRun} />}
 
       {status === 'menu' && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-between p-4 font-comic">
@@ -131,10 +142,10 @@ export default function App() {
               ))}
             </div>
             <button className="cbtn red pulse px-8 py-2 text-3xl sm:text-4xl" disabled={starting} onClick={begin}>
-              {starting ? 'LISTENING…' : '🎤 START SCREAMING!'}
+              {starting ? 'CHECKING MIC…' : '🎤 START SCREAMING!'}
             </button>
             <div className="mt-2 font-sans text-xs font-bold text-white/80" style={{ textShadow: '1px 1px 0 #000' }}>
-              Allow the microphone when asked. Works fully in your browser — no API key. (No mic? Hold SPACE.)
+              Microphone required — voice is the only control. Works in your browser, no API key. Best in Chrome / Edge.
             </div>
           </div>
         </div>

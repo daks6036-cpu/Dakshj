@@ -117,6 +117,9 @@ class FakeMic {
   lastHeard = '';
   sensitivity = 1;
   queue = 0;
+  micState = 'on';
+  speechState = 'listening';
+  lastRookWord = '';
   update() {
     this.level = this.queue > 0 ? 1 : 0;
     this.rookActive = this.queue > 0;
@@ -167,16 +170,40 @@ try {
   console.log('late game OK: wave', game.wave, 'obstacles', game.obstacles?.length, 'events seen', new Set(hudFrames.map((h) => h.event?.id).filter(Boolean)).size);
   console.log('game over?', game.status);
 
-  // ---- strict ROOK gate: shouting without the word must NOT move the player ----
+  // ---- strict ROOK gate: no word = no movement. SPACE must do nothing. ----
   game.start();
   const px0 = game.p.x, pz0 = game.p.z;
-  step(game, 120); // ~2s of shouting (mic.level = 0 in the fake unless queue>0)
+  // loud shouting but NO rook word: mic.level high, gate closed
+  game.mic.queue = 0;
+  for (let i = 0; i < 120; i++) {
+    game.mic.level = 1; // simulate a full-volume scream with no ROOK
+    game.mic.rookActive = false;
+    game.tick((t += 1000 / 60));
+  }
   const movedWithoutRook = Math.hypot(game.p.x - px0, game.p.z - pz0);
-  console.log('moved with NO rook word:', movedWithoutRook.toFixed(3), '(must be ~0)');
+  console.log('screamed with NO ROOK word -> moved:', movedWithoutRook.toFixed(3), '(must be ~0)');
+
+  // SPACE must not move the player any more
+  const sx = game.p.x, sz = game.p.z;
+  game.keys[' '] = true;
+  for (let i = 0; i < 120; i++) game.tick((t += 1000 / 60));
+  game.keys[' '] = false;
+  const movedWithSpace = Math.hypot(game.p.x - sx, game.p.z - sz);
+  console.log('held SPACE           -> moved:', movedWithSpace.toFixed(3), '(must be ~0)');
+
+  // now actually say ROOK
   game.mic.queue = 1;
-  step(game, 20);
+  for (let i = 0; i < 20; i++) {
+    game.mic.level = 1;
+    game.tick((t += 1000 / 60));
+    if (i === 1) game.mic.queue = 1;
+  }
   const movedWithRook = Math.hypot(game.p.x - px0, game.p.z - pz0);
-  console.log('moved after ROOK:', movedWithRook.toFixed(2), '(must be > 1)');
+  console.log('said ROOK            -> moved:', movedWithRook.toFixed(2), '(must be > 1)');
+
+  if (movedWithoutRook > 0.5) { console.error('FAIL: moved without the ROOK word'); process.exitCode = 1; }
+  if (movedWithSpace > 0.5) { console.error('FAIL: SPACE still moves the player'); process.exitCode = 1; }
+  if (movedWithRook < 1) { console.error('FAIL: ROOK word did not move the player'); process.exitCode = 1; }
 
   // ---- force every variant + a void well + a meteor, then simulate ----
   game.wave = 12;
