@@ -65,15 +65,17 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
     setBusy(null);
   };
 
+  // Audio unlock must also happen inside the original tap. The parent calls
+  // onEnableAudio() in the click handler; we only re-affirm the status here.
   useEffect(() => {
     if (autoRan.current) return;
     autoRan.current = true;
-    // The user just clicked "play", so we are inside a gesture — safe to try audio.
-    void enableAudio();
+    if (!audioOn) void enableAudio();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const micBlocked = mic.micState === 'denied' || mic.micState === 'missing';
+  const micBlocked = mic.micState === 'denied' || mic.micState === 'missing' || mic.micState === 'insecure';
+  const insecure = mic.micState === 'insecure';
   const speechDead = mic.speechState === 'unsupported' || mic.speechState === 'denied' || mic.speechState === 'network';
   const voiceOn = mic.ok && !speechDead && mic.speechState !== 'idle';
   const voiceOff = !voiceOn;
@@ -129,8 +131,14 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
             )}
             {mic.speechState === 'denied' && <>Speech recognition was blocked — reload the page and allow the microphone.</>}
             {mic.speechState === 'network' && <>The speech service is unreachable. Check your internet connection.</>}
-            {(mic.micState === 'idle' || mic.micState === 'insecure') && mic.speechState !== 'unsupported' && (
-              <>Press TURN ON and allow the microphone when your browser asks.</>
+            {mic.micState === 'insecure' && (
+              <>
+                This page is not on a secure connection, so the browser <b>hides the microphone</b>. Open the game over{' '}
+                <b>https://</b> (or on localhost) — that is the only way mobile will ask for permission.
+              </>
+            )}
+            {mic.micState === 'idle' && mic.speechState !== 'unsupported' && (
+              <>Press <b>TURN ON</b> and allow the microphone when your browser asks.</>
             )}
             {voiceOn && <>Listening as <b>{mic.lang}</b>. Say “ROOK!” to drive.</>}
           </div>
@@ -152,6 +160,19 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
               </div>
               {mic.lastHeard && <div className="mt-0.5 truncate text-[11px] font-sans font-bold opacity-50">heard: “{mic.lastHeard}”</div>}
             </div>
+          )}
+
+          {/* If the browser never showed its sheet, give one obvious tap target.
+              getUserMedia must fire from THIS click, not from an effect. */}
+          {!mic.ok && !micBlocked && mic.micState !== 'insecure' && (
+            <button
+              className="cbtn mt-1.5 w-full text-lg"
+              style={{ background: '#ffd23f' }}
+              disabled={busy === 'voice'}
+              onClick={enableVoice}
+            >
+              👆 TAP TO ALLOW MICROPHONE
+            </button>
           )}
 
           {mic.ok && !voiceOn && !speechDead && (
@@ -208,9 +229,11 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
         </button>
         {!canPlay && (
           <div className="mt-1 text-center text-[11px] font-sans font-bold opacity-60">
-            {speechDead
-              ? 'Voice cannot work in this browser — open in Chrome or Edge.'
-              : 'Both switches must be ON. Voice is the only way to move.'}
+            {insecure
+              ? 'Microphone is blocked on non-https pages. Open the game over https:// to allow it.'
+              : speechDead
+                ? 'Voice cannot work in this browser — open in Chrome or Edge.'
+                : 'Both switches must be ON. Voice is the only way to move.'}
           </div>
         )}
       </div>

@@ -102,23 +102,24 @@ export class MicInput {
     }
     const w = window as any;
     const AC: typeof AudioContext = w.AudioContext || w.webkitAudioContext;
-    if (!w.isSecureContext && !w.AudioContext) {
+
+    // getUserMedia ONLY exists in a secure context (https or localhost). On a
+    // plain-http mobile URL it is missing entirely, which is NOT "no microphone".
+    if (!w.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       this.micState = 'insecure';
+      this.startSpeech();
+      return false;
     }
+
     try {
       if (!AC) throw new Error('no AudioContext');
       this.ctx = this.ctx || new AC();
       if (this.ctx.state === 'suspended') await this.ctx.resume().catch(() => {});
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error('no getUserMedia');
-      // Ask for the most permissive stream first; fall back if the browser rejects
-      // the constraints (some mobile browsers throw on exact constraint sets).
-      try {
-        this.stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-        });
-      } catch {
-        this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      }
+      // IMPORTANT (mobile): call getUserMedia exactly ONCE and only inside the
+      // user's tap. A retry after a rejected constraint set is treated as a
+      // second, ungated request and mobile browsers silently deny it — which is
+      // why the native permission sheet never appeared.
+      this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const src = this.ctx.createMediaStreamSource(this.stream);
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 1024;
@@ -131,7 +132,16 @@ export class MicInput {
     } catch (e: any) {
       this.ok = false;
       const name = String(e?.name || '');
-      this.micState = name === 'NotAllowedError' || name === 'SecurityError' ? 'denied' : 'missing';
+      const msg = String(e?.message || '').toLowerCase();
+      if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') {
+        this.micState = 'denied';
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
+        this.micState = 'missing';
+      } else if (msg.includes('secure') || msg.includes('permission') || !w.isSecureContext) {
+        this.micState = 'insecure';
+      } else {
+        this.micState = 'missing';
+      }
     }
     // only boot speech once; a second recogniser would double-count ROOKs
     if (!this.speechActive) this.startSpeech();
@@ -141,6 +151,22 @@ export class MicInput {
       this.spawnRec();
     }
     return this.ok;
+  }
+
+  /**
+   * Check whether permission was already granted in a previous visit. Chrome
+   * remembers it, so we can skip the browser sheet entirely and start quietly.
+   * Returns 'granted' | 'denied' | 'prompt' | 'unknown'.
+   */
+  async permissionState(): Promise<'granted' | 'denied' | 'prompt' | 'unknown'> {
+    try {
+      const perms = (navigator as any).permissions;
+      if (!perms?.query) return 'unknown';
+      const st = await perms.query({ name: 'microphone' as PermissionName });
+      return (st.state as 'granted' | 'denied' | 'prompt') ?? 'unknown';
+    } catch {
+      return 'unknown';
+    }
   }
 
   // ------------------------------------------------------------- speech engine

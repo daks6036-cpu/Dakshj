@@ -50,6 +50,27 @@ export default function App() {
   }, []);
 
   const status = hud?.status ?? 'menu';
+
+  // Returning visitors already granted the mic in a previous session. Browsers
+  // remember that, so start listening immediately instead of making them press
+  // play and approve a sheet that will never appear again.
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      if (micStarted.current) return;
+      const state = await mic.permissionState();
+      if (!alive || micStarted.current) return;
+      if (state === 'granted') {
+        micStarted.current = true;
+        void mic.start();
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     if (status !== 'menu') return;
     const id = setInterval(() => menuTick((n) => n + 1), 400);
@@ -76,13 +97,15 @@ export default function App() {
 
   // Pressing play raises the permission notification FIRST. It asks for voice
   // and audio separately and only unlocks the game once both are really on.
+  // Runs DIRECTLY inside the play button's click handler. Mobile browsers only
+  // show the native permission sheet when getUserMedia is called synchronously
+  // from a real tap — deferring it into an effect silently denies on mobile.
   const begin = () => {
     setStarting(true);
-    // Kick off the mic request immediately (still inside the click gesture) and
-    // show the prompt at the same time so the user sees what is being asked for.
+    void sfx.enable(mic.ctx); // audio unlock, same gesture
     if (!micStarted.current) {
       micStarted.current = true;
-      void mic.start();
+      void mic.start(); // triggers the browser's "Allow microphone?" sheet
     }
     setPerms(true);
     setStarting(false);
