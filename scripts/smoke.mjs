@@ -120,6 +120,11 @@ class FakeMic {
   micState = 'on';
   speechState = 'listening';
   lastRookWord = '';
+  acousticOnly = false;
+  detectMethod = '';
+  acoustic = { cfg: { sensitivity: 1 }, push: () => null, last: null };
+  brightness() { return 0.3; }
+  acceptRook(m) { this.detectMethod = m; this.pendingRooks += 1; this.rookActive = true; }
   update() {
     this.level = this.queue > 0 ? 1 : 0;
     this.rookActive = this.queue > 0;

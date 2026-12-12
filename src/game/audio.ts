@@ -2,6 +2,8 @@
 // STRICT ROOK GATE: you ONLY move when you say the word "ROOK" (or a close phonetic match).
 // Shouting anything else = zero movement. Loudness only controls HOW FAST while ROOK is active.
 
+import { AcousticRook, type Burst } from './acoustic';
+
 type Dir = 'up' | 'down' | 'left' | 'right';
 
 /**
@@ -59,6 +61,7 @@ export class MicInput {
   analyser: AnalyserNode | null = null;
   stream: MediaStream | null = null;
   buf: Float32Array<ArrayBuffer> = new Float32Array(1024);
+  freqBuf = new Uint8Array(512);
   ok = false;
   micState: MicState = 'idle';
   speechState: SpeechState = 'idle';
@@ -75,6 +78,13 @@ export class MicInput {
   rookHold = 0; // seconds remaining of rook gate
   loudNoRook = false; // shouting loud but NOT saying ROOK (for HUD feedback)
   lastRookAt = 0;
+  /** Offline shout detection — works with no Speech API and no network. */
+  acoustic = new AcousticRook();
+  /** How the last ROOK was detected ('speech' | 'acoustic'), for the HUD. */
+  detectMethod = '';
+  lastBurst: Burst | null = null;
+  /** True when we have no word recognition and must rely on the waveform. */
+  acousticOnly = false;
   lastHeard = ''; // last transcript the recogniser produced
   // Recognition language. Defaults to the browser locale (en-IN on Indian
   // devices) because en-US mishears Indian English badly.
@@ -92,7 +102,22 @@ export class MicInput {
   private pendingDirs: Dir[] = [];
   private errors = 0;
 
-  async start(): Promise<boolean> {
+  private starting: Promise<boolean> | null = null;
+
+  /**
+   * Idempotent: calling this twice in quick succession (a tap handler and the
+   * dialog both ask) joins the SAME request instead of resetting state — that
+   * double-call is what made the permission UI flicker on and off.
+   */
+  start(): Promise<boolean> {
+    if (this.starting) return this.starting;
+    this.starting = this.doStart().finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  private async doStart(): Promise<boolean> {
     this.micState = 'requesting';
     // retry path: release the previous stream so we do not leak tracks
     if (this.stream) {
@@ -176,6 +201,7 @@ export class MicInput {
     if (!SR) {
       this.speechState = 'unsupported';
       this.speechOk = false;
+      this.syncAcousticFallback(); // shout-shape detection takes over
       return;
     }
     this.SpeechCtor = SR;
@@ -214,6 +240,7 @@ export class MicInput {
       this.speechOk = true;
       this.errors = 0;
       this.backoff = 0.4;
+      this.syncAcousticFallback();
     };
 
     r.onresult = (e: any) => {
@@ -254,6 +281,7 @@ export class MicInput {
           this.pendingRooks += found - prev;
           this.seen.set(i, found);
           this.lastRookWord = rookWord;
+          this.detectMethod = 'speech';
           this.armGate();
         }
       }
@@ -267,6 +295,7 @@ export class MicInput {
         this.speechActive = false;
         this.speechOk = false;
         this.speechState = 'denied';
+        this.syncAcousticFallback();
         return;
       }
       if (code === 'network') {
@@ -275,6 +304,7 @@ export class MicInput {
       } else {
         this.speechState = 'error';
       }
+      this.syncAcousticFallback();
       this.errors++;
     };
 
@@ -295,6 +325,11 @@ export class MicInput {
       this.recRunning = false;
       this.scheduleRestart(0.8);
     }
+  }
+
+  /** Called whenever speech availability changes. */
+  private syncAcousticFallback() {
+    this.acousticOnly = !this.speechActive || this.speechState === 'unsupported' || this.speechState === 'denied' || this.speechState === 'network' || this.speechState === 'error';
   }
 
   private scheduleRestart(sec?: number) {
@@ -356,7 +391,19 @@ export class MicInput {
     const k = raw > this.level ? 1 - Math.exp(-28 * dt) : 1 - Math.exp(-5 * dt);
     this.level += (raw - this.level) * k;
 
-    // STRICT GATE: gatedLevel is 0 unless ROOK word is active
+    // ---- offline acoustic detection (no Speech API, no network, no key) ----
+    this.acoustic.cfg.sensitivity = this.sensitivity;
+    const burst = this.acoustic.push(this.level, this.brightness(), dt);
+    if (burst) {
+      this.lastBurst = burst;
+      // Only use the acoustic path when word recognition cannot work, so saying
+      // "look" or "book" never fires when speech recognition IS available.
+      if (this.acousticOnly && this.ok) {
+        this.acceptRook('acoustic');
+      }
+    }
+
+    // STRICT GATE: gatedLevel is 0 unless ROOK is active
     if (this.rookActive) {
       this.gatedLevel = this.level;
       this.loudNoRook = false;
@@ -364,6 +411,30 @@ export class MicInput {
       this.gatedLevel = 0;
       this.loudNoRook = this.level > 0.35;
     }
+  }
+
+  /** 0..1 spectral brightness — separates voiced shouts from bass rumble/hiss. */
+  private brightness(): number {
+    const a = this.analyser;
+    if (!a) return 0.3;
+    a.getByteFrequencyData(this.freqBuf);
+    const n = Math.min(this.freqBuf.length, 128);
+    let sum = 0;
+    let mag = 0;
+    for (let i = 0; i < n; i++) {
+      sum += i * this.freqBuf[i];
+      mag += this.freqBuf[i];
+    }
+    if (mag < 1) return 0;
+    // centroid in bin units, roughly 0..64 -> normalise
+    return Math.min(1, sum / mag / 64);
+  }
+
+  /** Single place that opens the gate, whichever method detected ROOK. */
+  acceptRook(method: 'speech' | 'acoustic') {
+    this.detectMethod = method;
+    this.pendingRooks += 1;
+    this.armGate();
   }
 
   recalibrate() {

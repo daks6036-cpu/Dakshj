@@ -65,23 +65,26 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
     setBusy(null);
   };
 
-  // Audio unlock must also happen inside the original tap. The parent calls
-  // onEnableAudio() in the click handler; we only re-affirm the status here.
+  // The parent already fired mic.start() + audio unlock inside the tap.
+  // Do NOT call them again here — a second call reset the state and made the
+  // permission buttons flash on and off. This effect only mirrors real status.
   useEffect(() => {
     if (autoRan.current) return;
     autoRan.current = true;
-    if (!audioOn) void enableAudio();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const micBlocked = mic.micState === 'denied' || mic.micState === 'missing' || mic.micState === 'insecure';
   const insecure = mic.micState === 'insecure';
   const speechDead = mic.speechState === 'unsupported' || mic.speechState === 'denied' || mic.speechState === 'network';
-  const voiceOn = mic.ok && !speechDead && mic.speechState !== 'idle';
+  // Word recognition gone? Then the offline waveform detector drives the game.
+  // Voice is still usable as long as the microphone stream is open.
+  const usingAcoustic = mic.ok && (speechDead || mic.speechState === 'idle') && mic.acousticOnly;
+  const voiceOn = mic.ok && (!speechDead || usingAcoustic) && (mic.speechState !== 'idle' || usingAcoustic);
   const voiceOff = !voiceOn;
   const canPlay = voiceOn && audioOn;
 
-  const voiceDot = voiceOn ? 'bg-green-400' : voiceOff && (micBlocked || speechDead) ? 'bg-red-500' : 'bg-yellow-400';
+  const voiceDot = voiceOn ? 'bg-green-400' : voiceOff && (micBlocked || (speechDead && !usingAcoustic)) ? 'bg-red-500' : 'bg-yellow-400';
 
   return (
     <div className="absolute inset-0 z-50 flex items-center justify-center bg-[#14101c]/95 p-3 font-comic">
@@ -140,13 +143,19 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
             {mic.micState === 'idle' && mic.speechState !== 'unsupported' && (
               <>Press <b>TURN ON</b> and allow the microphone when your browser asks.</>
             )}
-            {voiceOn && <>Listening as <b>{mic.lang}</b>. Say “ROOK!” to drive.</>}
+            {voiceOn && usingAcoustic && (
+              <>
+                Word recognition is unavailable here, so the game is using <b>offline shout detection</b> — it listens to the{' '}
+                <b>shape of your shout</b> (loud, short, sharp) instead. No internet or key needed. Shout a crisp “ROOK!”.
+              </>
+            )}
+            {voiceOn && !usingAcoustic && <>Listening as <b>{mic.lang}</b>. Say “ROOK!” to drive.</>}
           </div>
 
           {/* live proof that the mic is really hearing you */}
           {mic.ok && !mic.calibrating && (
             <div className="mt-1.5">
-              <div className="relative h-4 overflow-hidden rounded-full border-2 border-[var(--ink)] bg-white/70">
+              <div className="relative h-6 overflow-hidden rounded-full border-[3px] border-[var(--ink)] bg-white/70">
                 <div
                   className="h-full"
                   style={{
@@ -154,9 +163,17 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
                     background: mic.rookActive ? 'linear-gradient(90deg,#22c55e,#facc15,#ff2d55)' : '#c9c2b6',
                   }}
                 />
-                <span className="absolute inset-0 flex items-center justify-center text-[10px] text-[var(--ink)]">
-                  {flash ? '✅ ROOK DETECTED' : mic.rookActive ? 'GATE OPEN' : 'say “ROOK” to test'}
+                <span className="absolute inset-0 flex items-center justify-center text-[11px] font-bold text-[var(--ink)]">
+                  {flash ? '✅ ROOK DETECTED!' : mic.rookActive ? 'GATE OPEN — GO!' : 'say “ROOK” to test'}
                 </span>
+              </div>
+              <div className="mt-0.5 flex items-center justify-between text-[10px] font-sans font-bold opacity-60">
+                <span>
+                  {usingAcoustic ? '🎚 OFFLINE SHOUT DETECTOR' : '🗣 WORD RECOGNITION'}
+                  {mic.detectMethod === 'acoustic' && ' · last: acoustic'}
+                  {mic.detectMethod === 'speech' && ' · last: word'}
+                </span>
+                <span>peak {Math.round((mic.acoustic?.last?.peak ?? 0) * 100)}%</span>
               </div>
               {mic.lastHeard && <div className="mt-0.5 truncate text-[11px] font-sans font-bold opacity-50">heard: “{mic.lastHeard}”</div>}
             </div>
@@ -231,8 +248,8 @@ export function Permissions({ mic, onReady, onEnableAudio, muted, onMute, onDism
           <div className="mt-1 text-center text-[11px] font-sans font-bold opacity-60">
             {insecure
               ? 'Microphone is blocked on non-https pages. Open the game over https:// to allow it.'
-              : speechDead
-                ? 'Voice cannot work in this browser — open in Chrome or Edge.'
+              : micBlocked
+                ? 'Allow the microphone to play — voice is the only control.'
                 : 'Both switches must be ON. Voice is the only way to move.'}
           </div>
         )}

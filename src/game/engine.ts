@@ -51,6 +51,8 @@ export interface HudState {
   speechState: string;
   lastHeard: string;
   audioOn: boolean;
+  /** 'speech' (browser word recognition) or 'acoustic' (offline shout shape) */
+  detectMethod: string;
   // events & fun
   event: GameEvent | null;
   eventT: number;
@@ -3178,6 +3180,7 @@ export class Game {
       speechState: this.mic.speechState,
       lastHeard: this.mic.lastHeard,
       audioOn: this.sfx.running,
+      detectMethod: this.mic.detectMethod,
       event: this.event,
       eventT: Math.max(0, this.eventT),
       starT: Math.max(0, this.starT),

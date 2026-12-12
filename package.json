@@ -10,8 +10,9 @@
     "smoke": "node scripts/smoke.mjs",
     "test:rook": "node scripts/rook-test.mjs",
     "test:audio": "node scripts/audio-test.mjs",
-    "test": "npm run test:rook && npm run test:audio && npm run test:perm && npm run smoke",
-    "test:perm": "node scripts/permission-test.mjs"
+    "test": "npm run test:rook && npm run test:acoustic && npm run test:audio && npm run test:perm && npm run smoke",
+    "test:perm": "node scripts/permission-test.mjs",
+    "test:acoustic": "node scripts/acoustic-test.mjs"
   },
   "dependencies": {
     "clsx": "2.1.1",
